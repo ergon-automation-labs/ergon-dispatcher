@@ -34,6 +34,11 @@ defmodule BotArmyDispatcher.DiscordPublisher do
              %{"tenant_id" => @tenant_id, "user_id" => user_id},
              timeout_ms: @context_timeout_ms
            ) do
+        # The answer lives in `data` (context_broker 0.1.82+); the flat read stays for the
+        # window while the old broker is still answering on the node.
+        {:ok, %{"ok" => true, "data" => %{"notification_allowed" => true}}} ->
+          true
+
         {:ok, %{"ok" => true, "notification_allowed" => true}} ->
           true
 
