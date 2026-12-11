@@ -15,7 +15,19 @@ defmodule BotArmyDispatcher.BridgeHealthMonitor do
   - After mini is active: retries air every 15 minutes indefinitely
 
   **NATS Signals:**
-  - Probe: `bot_army.{service}.health.air` (health check request/reply)
+  - Probe: the node-stamped health subject in `@probe_subjects` — **not** a name
+    invented from the service atom. `bot_army.bridge.health.air` was the guess;
+    the bridge answers `bot_army.claude.health.air` (and sre answers
+    `bot_army.sre.health.air`, not `bot_army.sre_bot.…`), so two of three probes
+    timed out every 5 minutes from 2026-11-28 to 2026-12-11. The monitor read
+    "nothing answers this subject" as "air is down" and activated the mini
+    standby forever: two bridges answering all ~160 `bridge.*` subjects with
+    per-node ETS state, which is how `bridge.job.status` became a coin flip.
+  - Probe, second opinion: the node-agnostic `any` subject answers when *some*
+    instance is alive. `verdict/2` uses it to tell a real air outage (some
+    instance answers, air does not) from a dead probe (nothing answers either).
+    A dead probe is never counted as a failure and never fails over; it is
+    logged at `:error` with the subject named.
   - Failover: publishes to `system.failover.request` with:
     - `{"service":"{service}","action":"activate_mini"}` - switch to mini
     - `{"service":"{service}","action":"prefer_air"}` - air recovered
@@ -46,6 +58,17 @@ defmodule BotArmyDispatcher.BridgeHealthMonitor do
   # (comma-separated); unset keeps the legacy default, set-but-empty idles
   # the monitor (starter ships an empty value).
   @monitored_services [:bridge, :synapse, :sre_bot]
+
+  # What each service actually answers, per node. `air` is the node-stamped
+  # subject the responder serves only from air (the bridge stamps
+  # `bot_army.claude.health.#{bot_node}` from its own config), `any` is answered
+  # by whichever instance is alive. The names are the bots', not ours: a
+  # monitor that invents a subject measures its own spelling forever.
+  @probe_subjects %{
+    bridge: %{air: "bot_army.claude.health.air", any: "bot_army.claude.health"},
+    synapse: %{air: "bot_army.synapse.health.air", any: "bot_army.synapse.health"},
+    sre_bot: %{air: "bot_army.sre.health.air", any: "bot_army.sre.health"}
+  }
 
   defp monitored_services do
     case System.get_env("DISPATCHER_HEALTH_SERVICES") do
@@ -149,39 +172,79 @@ defmodule BotArmyDispatcher.BridgeHealthMonitor do
     {:noreply, state}
   end
 
+  @doc """
+  The subject pair probed for a service: `%{air: ..., any: ...}`.
+
+  A service configured through `DISPATCHER_HEALTH_SERVICES` that has no entry
+  falls back to the old convention, `bot_army.<service>.health[.air]`.
+  """
+  def probe_subjects(service) do
+    Map.get(@probe_subjects, service, %{
+      air: "bot_army.#{service}.health.air",
+      any: "bot_army.#{service}.health"
+    })
+  end
+
+  @doc """
+  What a probe pair means.
+
+    * `:air_healthy` — air answered.
+    * `:air_down` — air did not answer, but some instance did: a real outage.
+    * `:probe_dead` — neither answered: the question is broken, not the service.
+  """
+  def verdict({:ok, _air}, _any), do: :air_healthy
+  def verdict({:error, _air}, {:ok, _any}), do: :air_down
+  def verdict({:error, _air}, _any), do: :probe_dead
+
   # Private functions
 
   defp perform_health_check(state, service) do
-    case probe_service_health(state.conn, service) do
+    subjects = probe_subjects(service)
+
+    case probe_service(state.conn, service) do
       {:ok, health_response} ->
         on_service_success(state, service, health_response)
 
       {:error, reason} ->
         Logger.warning(
-          "[MultiServiceHealthMonitor] #{service} health check failed: #{inspect(reason)}"
+          "[MultiServiceHealthMonitor] #{service} health check failed on #{subjects.air}: #{inspect(reason)}"
         )
 
         on_service_failure(state, service)
+
+      {:probe_dead, reason} ->
+        on_probe_dead(state, service, subjects, reason)
     end
   end
 
-  defp probe_service_health(conn, service) when is_nil(conn) do
-    {:error, "NATS connection not available"}
+  defp probe_service(conn, _service) when is_nil(conn), do: {:probe_dead, :nats_unavailable}
+
+  defp probe_service(conn, service) do
+    subjects = probe_subjects(service)
+    air_result = request_health(conn, subjects.air)
+
+    # Only ask the second question when the first one failed: on a healthy fleet
+    # this is one request per service, as before.
+    any_result =
+      case air_result do
+        {:ok, _} -> :skipped
+        {:error, _} -> request_health(conn, subjects.any)
+      end
+
+    case verdict(air_result, any_result) do
+      :air_healthy -> {:ok, elem(air_result, 1)}
+      :air_down -> {:error, elem(air_result, 1)}
+      :probe_dead -> {:probe_dead, elem(air_result, 1)}
+    end
   end
 
-  defp probe_service_health(conn, service) do
-    subject = "bot_army.#{service}.health.air"
-    payload = "{}"
-
+  defp request_health(conn, subject) do
     try do
-      case Gnat.request(conn, subject, payload, timeout: @health_check_timeout_ms) do
+      case Gnat.request(conn, subject, "{}", timeout: @health_check_timeout_ms) do
         {:ok, response} ->
           case Jason.decode(response.body) do
             {:ok, decoded} ->
-              Logger.debug(
-                "[MultiServiceHealthMonitor] #{service} air health: #{decoded["status"]}"
-              )
-
+              Logger.debug("[MultiServiceHealthMonitor] #{subject} health: #{decoded["status"]}")
               {:ok, decoded}
 
             {:error, reason} ->
@@ -192,13 +255,36 @@ defmodule BotArmyDispatcher.BridgeHealthMonitor do
           {:error, reason}
       end
     rescue
-      e ->
-        {:error, "Health check exception: #{inspect(e)}"}
+      e -> {:error, "Health check exception: #{inspect(e)}"}
     end
+  end
+
+  # A probe whose subject nobody answers says nothing about the service. Counting
+  # it as a failure is how a standby ends up running beside a healthy primary:
+  # from 2026-11-28 to 2026-12-11 `bot_army.bridge.health.air` was never a subject
+  # any bot served, so the monitor activated the mini bridge every third probe and
+  # both bridges answered all ~160 `bridge.*` subjects with per-node state.
+  defp on_probe_dead(state, service, subjects, reason) do
+    Logger.error(
+      "[MultiServiceHealthMonitor] #{service} probe is dead, not a verdict: nothing answered " <>
+        "#{subjects.air} or #{subjects.any} (#{inspect(reason)}). Not counting this as an air " <>
+        "failure and not failing over — fix the subject, not the service."
+    )
+
+    service_state = state.services[service]
+
+    updated_service = %{
+      service_state
+      | consecutive_failures: 0,
+        last_air_attempt_time: DateTime.utc_now()
+    }
+
+    %{state | services: Map.put(state.services, service, updated_service)}
   end
 
   defp on_service_success(state, service, _health_response) do
     service_state = state.services[service]
+    subject = probe_subjects(service).air
 
     case service_state.current_target do
       :air ->
@@ -215,7 +301,10 @@ defmodule BotArmyDispatcher.BridgeHealthMonitor do
 
       :mini ->
         # Air recovered after being down
-        Logger.info("[MultiServiceHealthMonitor] #{service} air recovered, preparing failback")
+        Logger.info(
+          "[MultiServiceHealthMonitor] #{service} air recovered (#{subject} answered), preparing failback"
+        )
+
         publish_failover_signal(service, "prefer_air")
 
         updated_service = %{
