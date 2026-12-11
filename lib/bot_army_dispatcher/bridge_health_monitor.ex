@@ -41,6 +41,11 @@ defmodule BotArmyDispatcher.BridgeHealthMonitor do
   @name __MODULE__
   # Health check every 5 minutes
   @health_check_interval_ms 5 * 60 * 1000
+  # First check this soon after connecting. A restart used to leave the fleet
+  # unmeasured for 5 minutes, and — because `current_target` starts at :air —
+  # the monitor could not publish the `prefer_air` that stops a standby that is
+  # already running. Ten seconds is enough for the connection to settle.
+  @initial_probe_delay_ms 10_000
   # Retry air every 15 minutes when mini is active
   @air_retry_interval_ms 15 * 60 * 1000
   # Failure threshold before failover
@@ -129,7 +134,7 @@ defmodule BotArmyDispatcher.BridgeHealthMonitor do
         timers =
           Map.new(monitored_services(), fn service ->
             timer =
-              Process.send_after(self(), {:health_check, service}, @health_check_interval_ms)
+              Process.send_after(self(), {:health_check, service}, @initial_probe_delay_ms)
 
             {service, timer}
           end)
@@ -184,6 +189,18 @@ defmodule BotArmyDispatcher.BridgeHealthMonitor do
       any: "bot_army.#{service}.health"
     })
   end
+
+  @doc """
+  What a successful air probe means for the standby.
+
+    * `:prefer_air` — publish failback: air was believed down (`:mini`), or this
+      is the first measurement since boot (the belief was unknown, so the
+      standby may be up from before the restart).
+    * `:none` — air was already believed primary and measured so.
+  """
+  def failback_action(%{current_target: :mini}), do: :prefer_air
+  def failback_action(%{last_air_success_time: nil}), do: :prefer_air
+  def failback_action(_), do: :none
 
   @doc """
   What a probe pair means.
@@ -286,36 +303,26 @@ defmodule BotArmyDispatcher.BridgeHealthMonitor do
     service_state = state.services[service]
     subject = probe_subjects(service).air
 
-    case service_state.current_target do
-      :air ->
-        # Already on air, good
-        Logger.debug("[MultiServiceHealthMonitor] #{service} air healthy (primary active)")
-
-        updated_service = %{
-          service_state
-          | consecutive_failures: 0,
-            last_air_success_time: DateTime.utc_now()
-        }
-
-        %{state | services: Map.put(state.services, service, updated_service)}
-
-      :mini ->
-        # Air recovered after being down
+    case failback_action(service_state) do
+      :prefer_air ->
         Logger.info(
-          "[MultiServiceHealthMonitor] #{service} air recovered (#{subject} answered), preparing failback"
+          "[MultiServiceHealthMonitor] #{service} air is healthy (#{subject} answered), " <>
+            "publishing prefer_air so no standby keeps answering beside it"
         )
 
         publish_failover_signal(service, "prefer_air")
 
-        updated_service = %{
-          service_state
-          | consecutive_failures: 0,
-            last_air_success_time: DateTime.utc_now(),
-            last_air_attempt_time: DateTime.utc_now()
-        }
-
-        %{state | services: Map.put(state.services, service, updated_service)}
+      :none ->
+        Logger.debug("[MultiServiceHealthMonitor] #{service} air healthy (primary active)")
     end
+
+    updated_service = %{
+      service_state
+      | consecutive_failures: 0,
+        last_air_success_time: DateTime.utc_now()
+    }
+
+    %{state | services: Map.put(state.services, service, updated_service)}
   end
 
   defp on_service_failure(state, service) do

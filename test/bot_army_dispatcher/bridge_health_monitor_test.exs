@@ -68,4 +68,30 @@ defmodule BotArmyDispatcher.BridgeHealthMonitorTest do
              ) == :air_down
     end
   end
+
+  describe "failback_action/1" do
+    test "air believed primary and measured healthy publishes nothing" do
+      assert BridgeHealthMonitor.failback_action(%{
+               current_target: :air,
+               last_air_success_time: ~U[2026-12-11 05:00:00Z]
+             }) == :none
+    end
+
+    test "air believed down publishes prefer_air once it answers" do
+      assert BridgeHealthMonitor.failback_action(%{
+               current_target: :mini,
+               last_air_success_time: ~U[2026-12-10 05:00:00Z]
+             }) == :prefer_air
+    end
+
+    test "the first measurement since boot publishes prefer_air" do
+      # The belief resets to :air on restart while the standby keeps running, so
+      # "already on air" cannot be inferred from the default. Without this clause
+      # a restarted monitor is silent about a standby that is up right now.
+      assert BridgeHealthMonitor.failback_action(%{
+               current_target: :air,
+               last_air_success_time: nil
+             }) == :prefer_air
+    end
+  end
 end
