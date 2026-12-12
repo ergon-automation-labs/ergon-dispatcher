@@ -107,9 +107,8 @@ defmodule BotArmyDispatcher.FitnessReminderScheduler do
   end
 
   defp get_reminder_hour do
-    case System.get_env("FITNESS_REMINDER_HOUR") do
-      nil -> @default_reminder_hour
-      hour_str -> String.to_integer(hour_str)
-    end
+    "FITNESS_REMINDER_HOUR"
+    |> System.get_env(Integer.to_string(@default_reminder_hour))
+    |> String.to_integer()
   end
 end
