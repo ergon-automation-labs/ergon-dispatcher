@@ -253,6 +253,17 @@ defmodule BotArmyDispatcher.Handlers.SelfHealHandler do
 
   defp extract_user_id do
     System.get_env("BOT_ARMY_USER_ID") ||
-      System.get_env("BOT_ARMY_CLAUDE_USER_ID")
+      claude_user_id()
+  end
+
+  # Two keys, oldest last: BOT_ARMY_USER_ID is the current name, the CLAUDE one is
+  # the name the variable had before the fleet stopped being one agent's. Neither
+  # is set on any node, so the fallback is a real answer (nil: this event has no
+  # DM target) and not a missing arrangement — which is why the read states it.
+  defp claude_user_id do
+    case System.get_env("BOT_ARMY_CLAUDE_USER_ID", "") do
+      "" -> nil
+      id -> id
+    end
   end
 end

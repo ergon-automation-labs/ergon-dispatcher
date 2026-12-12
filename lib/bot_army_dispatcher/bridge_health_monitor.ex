@@ -84,6 +84,12 @@ defmodule BotArmyDispatcher.BridgeHealthMonitor do
   # the monitor (starter ships an empty value).
   @monitored_services [:bridge, :synapse, :sre_bot, :surface_discord]
 
+  # The same four, as the string the env var is parsed from. The default belongs
+  # where the key is read: an absent value used to be a `nil` branch, which reads
+  # as "somebody arranged this" to `make knobs-bot` and as "nobody said" to the
+  # next person. Kept next to @monitored_services so the two cannot drift.
+  @monitored_services_csv "bridge,synapse,sre_bot,surface_discord"
+
   # Services that hold something only one node may hold. The Discord surface's
   # gateway session belongs to the token; see the moduledoc. For these, the answer
   # is judged (not merely received) and the `any` subject is not a second opinion.
@@ -108,10 +114,7 @@ defmodule BotArmyDispatcher.BridgeHealthMonitor do
   }
 
   defp monitored_services do
-    case System.get_env("DISPATCHER_HEALTH_SERVICES") do
-      nil ->
-        @monitored_services
-
+    case System.get_env("DISPATCHER_HEALTH_SERVICES", @monitored_services_csv) do
       "" ->
         []
 
