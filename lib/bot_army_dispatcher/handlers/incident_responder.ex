@@ -21,7 +21,7 @@ defmodule BotArmyDispatcher.Handlers.IncidentResponder do
   require Logger
 
   alias BotArmyDispatcher.IncidentStore
-  alias BotArmyLibraryRuntime.NATS.Reply
+  alias BotArmyLibraryRuntime.NATS.{Reply, Requirements}
 
   @reconnect_delay_ms 5000
   @version Mix.Project.config()[:version]
@@ -35,6 +35,14 @@ defmodule BotArmyDispatcher.Handlers.IncidentResponder do
       description: "Query oracle confidence for a bot"
     }
   ]
+
+  # What each of these doors cannot answer without. The row is what both the refusal and the
+  # advertised `required:` come from, so the two cannot disagree.
+  @requires %{
+    "bridge.incident.list" => [],
+    "bridge.incident.get" => ["id"],
+    "dispatcher.retry.confidence" => ["bot_name"]
+  }
 
   def start_link(opts) do
     GenServer.start_link(__MODULE__, opts, name: __MODULE__)
@@ -55,7 +63,7 @@ defmodule BotArmyDispatcher.Handlers.IncidentResponder do
         Logger.info("[IncidentResponder] Connected to NATS, subscribing to incident topics")
 
         subscriptions = setup_subscriptions(conn)
-        BotArmyLibraryRuntime.Registry.register("incident_responder", @subjects, @version)
+        BotArmyLibraryRuntime.Registry.register("incident_responder", subjects(), @version)
 
         {:noreply, %{state | subscriptions: subscriptions, conn: conn}}
 
@@ -64,6 +72,11 @@ defmodule BotArmyDispatcher.Handlers.IncidentResponder do
         Process.send_after(self(), :connect_retry, @reconnect_delay_ms)
         {:noreply, state}
     end
+  end
+
+  @doc "The doors this responder answers, each with the fields it cannot answer without."
+  def subjects do
+    Enum.map(@subjects, &Map.put(&1, :required, Requirements.required(@requires, &1.subject)))
   end
 
   defp setup_subscriptions(conn) do
@@ -155,41 +168,80 @@ defmodule BotArmyDispatcher.Handlers.IncidentResponder do
 
   defp handle_get_request(msg) do
     case decode_json(msg.body) do
-      {:ok, %{"id" => incident_id}} when is_binary(incident_id) ->
-        case IncidentStore.get(incident_id) do
-          {:ok, incident} ->
-            reply(msg, Reply.ok(%{incident: incident}))
-
-          {:error, :not_found} ->
-            reply(msg, Reply.error("Incident not found", :not_found))
+      {:ok, params} when is_map(params) ->
+        case refuse_unless_named(msg, "bridge.incident.get", params) do
+          :ok -> answer_incident(msg, params["id"])
+          :refused -> :ok
         end
 
-      {:ok, _params} ->
-        reply(msg, Reply.error("Missing required field: id", :missing_field))
+      {:ok, _not_an_object} ->
+        reply(msg, Reply.error("the body is not a JSON object", :invalid_json))
 
       {:error, _reason} ->
         reply(msg, Reply.error("Invalid JSON in request body", :invalid_json))
     end
   end
 
+  defp answer_incident(msg, incident_id) do
+    case IncidentStore.get(incident_id) do
+      {:ok, incident} ->
+        reply(msg, Reply.ok(%{incident: incident}))
+
+      {:error, :not_found} ->
+        reply(msg, Reply.error("Incident not found", :not_found))
+    end
+  end
+
   defp handle_confidence_request(msg) do
     case decode_json(msg.body) do
-      {:ok, %{"bot_name" => bot_name}} when is_binary(bot_name) ->
-        result = BotArmyDispatcher.IntentEvaluator.get_confidence(bot_name)
-        reply(msg, Reply.ok(result))
+      {:ok, params} when is_map(params) ->
+        case refuse_unless_named(msg, "dispatcher.retry.confidence", params) do
+          :ok ->
+            result = BotArmyDispatcher.IntentEvaluator.get_confidence(params["bot_name"])
+            reply(msg, Reply.ok(result))
 
-      {:ok, _params} ->
-        reply(msg, Reply.error("Missing required field: bot_name", :missing_field))
+          :refused ->
+            :ok
+        end
+
+      {:ok, _not_an_object} ->
+        reply(msg, Reply.error("the body is not a JSON object", :invalid_json))
 
       {:error, _reason} ->
         reply(msg, Reply.error("Invalid JSON in request body", :invalid_json))
+    end
+  end
+
+  # The fleet's refusal, from this bot's row: `code: "missing_fields"`, a `missing` list, one
+  # sentence naming the whole contract, and the `origin` the consumer already recorded.
+  defp refuse_unless_named(msg, subject, params) do
+    case refusal_for(subject, params) do
+      nil ->
+        :ok
+
+      body ->
+        reply(msg, body)
+        :refused
+    end
+  end
+
+  @doc false
+  # The refusal this door answers, or `nil` when the request names everything its row needs.
+  # Public so a test can read it without a broker: `reply/2` publishes, and this builds.
+  def refusal_for(subject, params) do
+    required = Requirements.required(@requires, subject)
+
+    case Requirements.missing(params, required) do
+      [] -> nil
+      missing -> Requirements.refuse(subject, required, missing)
     end
   end
 
   defp reply(%{reply_to: nil}, _body), do: :ok
 
   defp reply(%{reply_to: reply_to}, body) do
-    with {:ok, conn} <- GenServer.call(BotArmyLibraryRuntime.NATS.Connection, :get_connection, 5000) do
+    with {:ok, conn} <-
+           GenServer.call(BotArmyLibraryRuntime.NATS.Connection, :get_connection, 5000) do
       headers = BotArmyLibraryRuntime.Tracing.inject_trace_context([])
 
       payload = Jason.encode!(body)
