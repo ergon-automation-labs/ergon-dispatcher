@@ -70,6 +70,33 @@ defmodule BotArmyDispatcher.Handlers.IncidentResponderRefusalTest do
     end
   end
 
+  describe "a database row is not JSON" do
+    # Measured 2026-12-13 on 0.5.105, before this: `bridge.incident.list` killed the
+    # responder with `Protocol.UndefinedError: protocol Jason.Encoder not implemented for
+    # %BotArmyDispatcher.Schemas.Incident{}` — so the door answered nothing at all, and every
+    # request restarted the process. The schema is not `@derive`d on purpose: `__meta__` and
+    # whatever else Ecto adds later has no business in a reply.
+    test "an incident encodes, without Ecto's bookkeeping" do
+      incident = %BotArmyDispatcher.Schemas.Incident{
+        id: "e5a9766f-97fa-4444-aec7-75ec99103e9a",
+        bot_name: "database_backups",
+        event_type: "health_degraded",
+        severity: 0.5,
+        observations: %{"status" => "degraded"},
+        triggered_at: ~U[2026-12-13 20:14:16Z]
+      }
+
+      json = incident |> IncidentResponder.incident_json() |> Jason.encode!() |> Jason.decode!()
+
+      refute Map.has_key?(json, "__meta__")
+      assert json["bot_name"] == "database_backups"
+      assert json["severity"] == 0.5
+      assert json["observations"] == %{"status" => "degraded"}
+      assert json["triggered_at"] == "2026-12-13T20:14:16Z"
+      assert json["id"] == "e5a9766f-97fa-4444-aec7-75ec99103e9a"
+    end
+  end
+
   describe "the refusal says who asked" do
     test "an undeclared sender is null, never a guess" do
       assert refusal("bridge.incident.get", %{})["origin"] == %{"bot" => nil, "node" => nil}
