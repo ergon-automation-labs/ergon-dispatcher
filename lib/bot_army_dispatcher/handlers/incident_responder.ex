@@ -21,6 +21,7 @@ defmodule BotArmyDispatcher.Handlers.IncidentResponder do
   require Logger
 
   alias BotArmyDispatcher.IncidentStore
+  alias BotArmyDispatcher.Schemas.Incident
   alias BotArmyLibraryRuntime.NATS.{Reply, Requirements}
 
   @reconnect_delay_ms 5000
@@ -162,8 +163,14 @@ defmodule BotArmyDispatcher.Handlers.IncidentResponder do
       |> add_opt(:action_outcome, action_outcome)
       |> add_opt(:since, since)
 
-    {:ok, result} = IncidentStore.list(opts)
-    reply(msg, Reply.ok(result))
+    case IncidentStore.list(opts) do
+      {:ok, %{incidents: incidents} = result} ->
+        reply(msg, Reply.ok(%{result | incidents: Enum.map(incidents, &incident_json/1)}))
+
+      {:error, reason} ->
+        Logger.warning("[IncidentResponder] list failed: #{inspect(reason)}")
+        reply(msg, Reply.error("the incident store did not answer", :store_unavailable))
+    end
   end
 
   defp handle_get_request(msg) do
@@ -185,7 +192,7 @@ defmodule BotArmyDispatcher.Handlers.IncidentResponder do
   defp answer_incident(msg, incident_id) do
     case IncidentStore.get(incident_id) do
       {:ok, incident} ->
-        reply(msg, Reply.ok(%{incident: incident}))
+        reply(msg, Reply.ok(%{incident: incident_json(incident)}))
 
       {:error, :not_found} ->
         reply(msg, Reply.error("Incident not found", :not_found))
@@ -223,6 +230,15 @@ defmodule BotArmyDispatcher.Handlers.IncidentResponder do
         reply(msg, body)
         :refused
     end
+  end
+
+  @doc false
+  # A database row is not JSON. `Reply.ok/1` encodes with `Jason.encode!/2`, which raises
+  # `Protocol.UndefinedError` on an Ecto struct — so both incident doors killed the responder
+  # instead of answering. `__meta__` is Ecto's bookkeeping and never belongs in a reply; the
+  # datetimes and the UUID encode as they are.
+  def incident_json(%Incident{} = incident) do
+    incident |> Map.from_struct() |> Map.drop([:__meta__])
   end
 
   @doc false
