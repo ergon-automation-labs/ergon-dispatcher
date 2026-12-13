@@ -255,14 +255,15 @@ defmodule BotArmyDispatcher.Handlers.IncidentResponder do
 
   defp reply(%{reply_to: nil}, _body), do: :ok
 
-  defp reply(%{reply_to: reply_to}, body) do
+  # `Reply.ok/1` and `Reply.error/2` already build the JSON binary. Encoding it again made
+  # every answer on all three doors a JSON *string* holding a JSON object, so a caller had to
+  # decode twice and `code`/`missing`/`origin` sat one level deeper than the rest of the fleet's.
+  defp reply(%{reply_to: reply_to}, body) when is_binary(body) do
     with {:ok, conn} <-
            GenServer.call(BotArmyLibraryRuntime.NATS.Connection, :get_connection, 5000) do
       headers = BotArmyLibraryRuntime.Tracing.inject_trace_context([])
 
-      payload = Jason.encode!(body)
-
-      Gnat.pub(conn, reply_to, payload, headers: headers)
+      Gnat.pub(conn, reply_to, body, headers: headers)
     end
   end
 
