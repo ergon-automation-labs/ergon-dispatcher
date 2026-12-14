@@ -93,12 +93,7 @@ defmodule BotArmyDispatcher.Handlers.LearningReviewResponder do
   @impl true
   def handle_info({:msg, msg}, state) do
     if msg.reply_to do
-      case msg.topic do
-        "bridge.learning.mark_reviewed" -> handle_mark_reviewed(msg, state)
-        "bridge.learning.list_due" -> handle_list_due(msg, state)
-        "bridge.learning.get" -> handle_get_learning(msg, state)
-        _ -> Logger.debug("[LearningReviewResponder] Unknown request: #{msg.topic}")
-      end
+      guarded(msg, state, &handle_message/2)
     end
 
     {:noreply, state}
@@ -115,6 +110,51 @@ defmodule BotArmyDispatcher.Handlers.LearningReviewResponder do
   def handle_info({:nats, :connected}, state) do
     Logger.info("[LearningReviewResponder] Reconnected to NATS, re-subscribing")
     {:noreply, state, {:continue, :connect}}
+  end
+
+  # Measured 2026-12-14: `bridge.learning.get` with a body that carried no
+  # `learning_id` raised `CaseClauseError` here — `{:ok, %{}}` matched neither the
+  # `%{"learning_id" => _}` clause nor the `{:error, _}` clause — and killed the
+  # responder before it could answer. 138 of those in one day's log. The caller saw
+  # exactly what it sees for a door nobody serves.
+  @doc false
+  def guarded(msg, state, fun) do
+    fun.(msg, state)
+  rescue
+    exception ->
+      refuse_raised(msg, state, exception, __STACKTRACE__)
+  catch
+    kind, reason ->
+      refuse_raised(msg, state, {kind, reason}, __STACKTRACE__)
+  end
+
+  defp handle_message(%{topic: "bridge.learning.mark_reviewed"} = msg, state),
+    do: handle_mark_reviewed(msg, state)
+
+  defp handle_message(%{topic: "bridge.learning.list_due"} = msg, state),
+    do: handle_list_due(msg, state)
+
+  defp handle_message(%{topic: "bridge.learning.get"} = msg, state),
+    do: handle_get_learning(msg, state)
+
+  defp handle_message(msg, _state) do
+    Logger.debug("[LearningReviewResponder] Unknown request: #{msg.topic}")
+    :ok
+  end
+
+  defp refuse_raised(msg, state, exception, stacktrace) do
+    Logger.error(
+      "[LearningReviewResponder] #{msg.topic} raised: " <>
+        Exception.format(:error, exception, stacktrace)
+    )
+
+    reply =
+      Reply.error(
+        "#{msg.topic} raised #{inspect(exception)} — the door is alive, the handler was not",
+        :handler_raised
+      )
+
+    send_reply(state, msg.reply_to, reply)
   end
 
   defp handle_mark_reviewed(msg, state) do
@@ -140,6 +180,13 @@ defmodule BotArmyDispatcher.Handlers.LearningReviewResponder do
             response = Reply.error(inspect(reason), :update_failed)
             send_reply(state, msg.reply_to, response)
         end
+
+      {:ok, _} ->
+        send_reply(
+          state,
+          msg.reply_to,
+          Reply.missing_fields(msg.topic, ["learning_id"], ["learning_id"])
+        )
 
       {:error, reason} ->
         response = Reply.error(inspect(reason), :invalid_request)
@@ -201,15 +248,25 @@ defmodule BotArmyDispatcher.Handlers.LearningReviewResponder do
             send_reply(state, msg.reply_to, response)
         end
 
+      {:ok, _} ->
+        send_reply(
+          state,
+          msg.reply_to,
+          Reply.missing_fields(msg.topic, ["learning_id"], ["learning_id"])
+        )
+
       {:error, reason} ->
         response = Reply.error(inspect(reason), :invalid_request)
         send_reply(state, msg.reply_to, response)
     end
   end
 
+  defp send_reply(_state, reply_to, _response) when not is_binary(reply_to), do: :ok
+
   defp send_reply(state, reply_to, response) do
-    if state.conn do
-      Gnat.pub(state.conn, reply_to, response)
+    case Map.get(state, :conn) do
+      nil -> Logger.warning("[LearningReviewResponder] No connection; reply to #{reply_to} lost")
+      conn -> Gnat.pub(conn, reply_to, response)
     end
   end
 
