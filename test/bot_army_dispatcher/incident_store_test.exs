@@ -3,11 +3,18 @@ defmodule BotArmyDispatcher.IncidentStoreTest do
   @moduletag :stores
   @moduletag :integration
 
+  import Ecto.Query
+
   alias BotArmyDispatcher.IncidentStore
+  alias BotArmyDispatcher.Schemas.Incident
 
   setup do
-    {:ok, _} = start_supervised(BotArmyDispatcher.Repo)
-    :ok
+    # Under `--include stores` the application supervisor already owns the repo; asking the
+    # test framework to start a second one is an `:already_started` crash, not a fixture.
+    case start_supervised(BotArmyDispatcher.Repo) do
+      {:ok, _pid} -> :ok
+      {:error, {:already_started, _pid}} -> :ok
+    end
   end
 
   describe "record/1" do
@@ -165,6 +172,30 @@ defmodule BotArmyDispatcher.IncidentStoreTest do
       assert length(result.incidents) == 2
       assert result.limit == 2
       assert result.offset == 0
+    end
+  end
+
+  describe "the total is a courtesy, the page is the answer" do
+    # Measured 2026-12-15: `incidents` held 3,760,413 rows and
+    # `order by triggered_at desc limit 50` was a 29.8 s parallel seq scan + top-N sort
+    # (no index on triggered_at), while the count ran *outside* `list/1`'s rescue. A database
+    # hiccup during the count therefore killed the responder instead of returning
+    # `{:error, _}` — that is the crash traceback air's dispatcher logged at 15:28.
+    test "a count the database refuses is nil, never a raise" do
+      query = from(i in Incident, where: fragment("this_column_does_not_exist > 0"))
+
+      assert IncidentStore.count_or_nil(query) == nil
+    end
+
+    test "a count that works is the number of matching rows" do
+      # These tests share a real database that outlives the run, so the name has to be one
+      # nothing else has ever used — a literal "counted" counted the rows left by the last run.
+      bot_name = "counted_#{System.unique_integer([:positive])}"
+      IncidentStore.record(%{bot_name: bot_name, event_type: "stale", severity: 0.5})
+
+      query = from(i in Incident, where: i.bot_name == ^bot_name)
+
+      assert IncidentStore.count_or_nil(query) == 1
     end
   end
 
