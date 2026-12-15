@@ -110,16 +110,44 @@ defmodule BotArmyDispatcher.Handlers.IncidentResponder do
   def handle_info({:msg, msg}, state) do
     BotArmyLibraryRuntime.Tracing.with_consumer_span(msg.topic, Map.get(msg, :headers), fn ->
       Logger.debug("[IncidentResponder] Received NATS message on subject: #{msg.topic}")
-
-      case msg.topic do
-        "bridge.incident.list" -> handle_list_request(msg)
-        "bridge.incident.get" -> handle_get_request(msg)
-        "dispatcher.retry.confidence" -> handle_confidence_request(msg)
-        _ -> :ok
-      end
+      answer(msg)
     end)
 
     {:noreply, state}
+  end
+
+  @doc false
+  # Route a message to the door that answers it. Total on purpose: a door that raises answers
+  # nothing, so the caller waits out its whole budget while the supervisor restarts a process
+  # that is subscribed again in two milliseconds. That is how `bridge.incident.list` was silent
+  # for two days on 0.5.104 — one unencodable row killed the responder on every request, and
+  # from outside the door looked healthy. An error reply is an answer; a crash is a silence
+  # wearing a subscription.
+  def answer(%{topic: topic} = msg) do
+    case topic do
+      "bridge.incident.list" -> handle_list_request(msg)
+      "bridge.incident.get" -> handle_get_request(msg)
+      "dispatcher.retry.confidence" -> handle_confidence_request(msg)
+      _ -> :ok
+    end
+  rescue
+    e ->
+      Logger.error(
+        "[IncidentResponder] #{topic} could not build an answer: " <>
+          Exception.format(:error, e, __STACKTRACE__)
+      )
+
+      reply(msg, crash_answer(topic))
+  end
+
+  @doc false
+  # The fleet's error shape for a door this responder could not answer. Public so a test can
+  # read it without a broker, and so the sentence and the code cannot drift apart.
+  def crash_answer(topic) do
+    Reply.error(
+      "#{topic} could not build an answer; the fault is in this responder, not in the request",
+      :internal_error
+    )
   end
 
   @impl true
