@@ -374,24 +374,22 @@ defmodule BotArmyDispatcher.BridgeHealthMonitor do
   end
 
   defp request_health(conn, subject) do
-    try do
-      case Gnat.request(conn, subject, "{}", timeout: @health_check_timeout_ms) do
-        {:ok, response} ->
-          case Jason.decode(response.body) do
-            {:ok, decoded} ->
-              Logger.debug("[MultiServiceHealthMonitor] #{subject} health: #{decoded["status"]}")
-              {:ok, decoded}
+    case Gnat.request(conn, subject, "{}", timeout: @health_check_timeout_ms) do
+      {:ok, response} ->
+        case Jason.decode(response.body) do
+          {:ok, decoded} ->
+            Logger.debug("[MultiServiceHealthMonitor] #{subject} health: #{decoded["status"]}")
+            {:ok, decoded}
 
-            {:error, reason} ->
-              {:error, "Failed to decode response: #{inspect(reason)}"}
-          end
+          {:error, reason} ->
+            {:error, "Failed to decode response: #{inspect(reason)}"}
+        end
 
-        {:error, reason} ->
-          {:error, reason}
-      end
-    rescue
-      e -> {:error, "Health check exception: #{inspect(e)}"}
+      {:error, reason} ->
+        {:error, reason}
     end
+  rescue
+    e -> {:error, "Health check exception: #{inspect(e)}"}
   end
 
   # A probe whose subject nobody answers says nothing about the service. Counting
@@ -558,26 +556,22 @@ defmodule BotArmyDispatcher.BridgeHealthMonitor do
   end
 
   defp publish_failover_signal(service, action) do
-    try do
-      case GenServer.call(Connection, :get_connection, 5_000) do
-        {:ok, conn} ->
-          payload = Jason.encode!(%{"service" => Atom.to_string(service), "action" => action})
-          Gnat.pub(conn, "system.failover.request", payload)
+    case GenServer.call(Connection, :get_connection, 5_000) do
+      {:ok, conn} ->
+        payload = Jason.encode!(%{"service" => Atom.to_string(service), "action" => action})
+        Gnat.pub(conn, "system.failover.request", payload)
 
-          Logger.info(
-            "[MultiServiceHealthMonitor] Published #{service} failover signal: #{action}"
-          )
+        Logger.info("[MultiServiceHealthMonitor] Published #{service} failover signal: #{action}")
 
-        {:error, reason} ->
-          Logger.error(
-            "[MultiServiceHealthMonitor] Failed to publish #{service} failover signal: #{inspect(reason)}"
-          )
-      end
-    rescue
-      e ->
+      {:error, reason} ->
         Logger.error(
-          "[MultiServiceHealthMonitor] Exception publishing #{service} failover: #{inspect(e)}"
+          "[MultiServiceHealthMonitor] Failed to publish #{service} failover signal: #{inspect(reason)}"
         )
     end
+  rescue
+    e ->
+      Logger.error(
+        "[MultiServiceHealthMonitor] Exception publishing #{service} failover: #{inspect(e)}"
+      )
   end
 end
