@@ -12,6 +12,10 @@ defmodule BotArmyDispatcher.IncidentStore do
   alias BotArmyDispatcher.Repo
   alias BotArmyDispatcher.Schemas.Incident
 
+  # A count over the whole incidents table is a second full pass; the page is what the caller
+  # asked for. Ten seconds is longer than any page needs and shorter than any caller's budget.
+  @count_timeout_ms 10_000
+
   @doc """
   Record a new degradation incident.
 
@@ -31,6 +35,11 @@ defmodule BotArmyDispatcher.IncidentStore do
   Useful for recording healing action results without needing the incident ID.
   """
   def update_most_recent(bot_name, attrs) do
+    # `Repo.one/2` returns the row or `nil`; it never returns `{:ok, _}`. The old clauses
+    # matched `{:ok, nil}` and `{:ok, incident}`, so every call — found or not found — died with
+    # `CaseClauseError` and the healing outcome was never written. The `{:error, _}` clause was
+    # unreachable code that made the failure look handled. Measured 2026-12-15: two of the
+    # `:stores` tests failed on it, and those tests are excluded from the default run.
     case Repo.one(
            from(i in Incident,
              where: i.bot_name == ^bot_name and is_nil(i.action_outcome),
@@ -38,19 +47,19 @@ defmodule BotArmyDispatcher.IncidentStore do
              limit: 1
            )
          ) do
-      {:ok, nil} ->
+      nil ->
         Logger.warning("[IncidentStore] No pending incident found for #{bot_name}")
         {:error, :not_found}
 
-      {:ok, incident} ->
+      incident ->
         incident
         |> Incident.changeset(attrs)
         |> Repo.update()
-
-      {:error, reason} ->
-        Logger.error("[IncidentStore] Failed to look up pending incident: #{inspect(reason)}")
-        {:error, reason}
     end
+  rescue
+    e ->
+      Logger.error("[IncidentStore] Failed to look up pending incident: #{inspect(e)}")
+      {:error, {:database_unavailable, Exception.message(e)}}
   end
 
   @doc """
@@ -90,7 +99,12 @@ defmodule BotArmyDispatcher.IncidentStore do
       |> apply_since_filter(opts)
       |> order_by(desc: :triggered_at)
 
-    total_count = Repo.aggregate(query, :count)
+    # The page is the answer; the total is a courtesy. A count here is a second full pass
+    # over a table that held 3.76 M rows on 2026-12-15, and it ran *outside* the rescue below:
+    # a database hiccup during the count killed the caller instead of returning `{:error, _}`.
+    # So the count gets its own timeout and its own rescue, and a page still comes back
+    # without it (`total_count: nil` — not zero, which would be a lie about an empty table).
+    total_count = count_or_nil(query)
 
     # CircuitBreakerRepo keeps all/2 raw: it returns the bare list (or raises
     # when the breaker is open). Rescue the raise so this function keeps its
@@ -101,6 +115,24 @@ defmodule BotArmyDispatcher.IncidentStore do
     rescue
       e -> {:error, {:database_unavailable, Exception.message(e)}}
     end
+  end
+
+  @doc """
+  How many rows the filter matches, or `nil` when the count does not finish in time.
+
+  Public so a test can hand it a query the database will refuse and check the shape of the
+  failure: this function must never raise, because its caller's answer is the page.
+  """
+  def count_or_nil(query) do
+    Repo.aggregate(query, :count, timeout: @count_timeout_ms)
+  rescue
+    e ->
+      Logger.warning(
+        "[IncidentStore] count did not answer (timeout: #{@count_timeout_ms} ms) and the page " <>
+          "is being answered without it: #{Exception.message(e)}"
+      )
+
+      nil
   end
 
   defp apply_bot_filter(query, opts) do
