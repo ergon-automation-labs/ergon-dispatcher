@@ -75,7 +75,13 @@ defmodule BotArmyDispatcher.ReviewNotificationScheduler do
     {:noreply, %{state | notified_learnings: new_notified}}
   end
 
-  defp fetch_due_learnings do
+  @doc """
+  Learnings due for review right now, as `{:ok, list}` or `{:error, reason}`.
+
+  Public so a test can pin the shape its caller branches on; the bare list this used to
+  return is what made every tick a `CaseClauseError`.
+  """
+  def due_learnings do
     now = DateTime.utc_now()
 
     query =
@@ -85,8 +91,18 @@ defmodule BotArmyDispatcher.ReviewNotificationScheduler do
         limit: @max_learnings_per_notification
       )
 
-    Repo.all(query)
+    # `handle_info/2` branches on `{:ok, list}` and `{:error, reason}`, and this returned the
+    # bare list: every tick — hourly, forever — died with
+    # `** (CaseClauseError) no case clause matching: []` and the supervisor restarted it.
+    # Measured 2026-12-15 in air's log at 14:29:50 and 15:29:47, 175 such crashes in the file.
+    # Keeping the tuple shape makes the caller's clauses mean what they say; the rescue keeps
+    # a database hiccup a warning instead of a crash.
+    {:ok, Repo.all(query)}
+  rescue
+    e -> {:error, Exception.message(e)}
   end
+
+  defp fetch_due_learnings, do: due_learnings()
 
   defp send_notifications(learnings, _state) do
     case ReviewNotificationBuilder.build_review_notification(learnings) do
