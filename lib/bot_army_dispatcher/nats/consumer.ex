@@ -39,6 +39,46 @@ defmodule BotArmyDispatcher.NATS.Consumer do
       subject: "dispatcher.system.health.digest.query",
       type: :request_reply,
       description: "Query latest system health digest"
+    },
+    %{
+      subject: "context.signal.learning.captured",
+      type: :publish,
+      description: "Signal that learning was captured"
+    },
+    %{
+      subject: "context.signal.learning.review_due",
+      type: :publish,
+      description: "Signal that learning review is due"
+    },
+    %{
+      subject: "context.briefing.alert",
+      type: :publish,
+      description: "Critical briefing alert"
+    },
+    %{
+      subject: "system.failover.request",
+      type: :publish,
+      description: "System failover request"
+    },
+    %{
+      subject: "context.signal.learning.insights",
+      type: :publish,
+      description: "Learning insights signal"
+    },
+    %{
+      subject: "events.learning.daily_report",
+      type: :publish,
+      description: "Daily learning report event"
+    },
+    %{
+      subject: "events.learning.feedback_analysis",
+      type: :publish,
+      description: "Learning feedback analysis event"
+    },
+    %{
+      subject: "dispatcher.system.health.digest",
+      type: :publish,
+      description: "Periodic system health digest"
     }
   ]
 
@@ -65,14 +105,22 @@ defmodule BotArmyDispatcher.NATS.Consumer do
         deployment_status =
           Application.get_env(:bot_army_dispatcher, :deployment_status, "deployed")
 
-        BotArmyLibraryRuntime.Registry.register("dispatcher", @subjects, @version, deployment_status)
+        BotArmyLibraryRuntime.Registry.register(
+          "dispatcher",
+          @subjects,
+          @version,
+          deployment_status
+        )
+
         Process.send_after(self(), :registry_heartbeat, @registry_heartbeat_ms)
 
         {:noreply, %{state | subscriptions: subscriptions, conn: conn}}
 
       {:error, _reason} ->
         next_attempt = state.reconnect_attempt + 1
-        delay = BotArmyLibraryRuntime.NATS.Connection.calculate_backoff(state.reconnect_attempt, 1000)
+
+        delay =
+          BotArmyLibraryRuntime.NATS.Connection.calculate_backoff(state.reconnect_attempt, 1000)
 
         Logger.warning(
           "[DispatcherConsumer] NATS connection not ready, will retry in #{delay}ms (attempt #{next_attempt})"
@@ -155,7 +203,13 @@ defmodule BotArmyDispatcher.NATS.Consumer do
       deployment_status =
         Application.get_env(:bot_army_dispatcher, :deployment_status, "deployed")
 
-      BotArmyLibraryRuntime.Registry.register("dispatcher", @subjects, @version, deployment_status)
+      BotArmyLibraryRuntime.Registry.register(
+        "dispatcher",
+        @subjects,
+        @version,
+        deployment_status
+      )
+
       Process.send_after(self(), :registry_heartbeat, @registry_heartbeat_ms)
     end
 
